@@ -112,6 +112,7 @@ Failed/context-exhausted workers can be replaced using their worker identity or 
 Never silently mark abandoned work done.
 
 Wait for all workers and require --check <dir> --stage review.
+When it warns that a worker completed an item after a rejected create_finding, the finding exists only in that worker's tool-audit.jsonl: save it yourself with create_finding from the logged arguments, correcting the field the error names, before aggregating.
 Use get_review_session for incomplete claims.
 Queues, claims, coverage and findings belong in MCP under <repo>/.well-actually; never create local verdicts/, verified/, findings.json, ratings.json or a shadow store.
 MCP must be available.

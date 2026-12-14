@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, expect, test } from "vitest";
 import { z } from "zod";
 import { fileURLToPath } from "node:url";
-import { reviewerAccess, reviewerRecordTools, runWorkerPool, claudeWorkerArgs } from "../skills/review/scripts/reviewer-runtime.ts";
+import { reviewerAccess, reviewerRecordTools, runReviewer, runWorkerPool, claudeWorkerArgs, unsavedFindings } from "../skills/review/scripts/reviewer-runtime.ts";
 import { claimReviewSession, getReviewSession } from "../../review-inbox/queues.mts";
 
 describe("reviewer capability boundary", () => {
@@ -117,6 +117,34 @@ describe("reviewer capability boundary", () => {
     expect(rejected.error!.issues.map(issue => issue.path.join("."))).toEqual(["finding.priority"]);
     expect(create.safeParse({ finding: { ...finding, fixes: ["Do X"] }, idempotencyKey: "source:1" }).success).toBe(false);
     expect(JSON.stringify(z.toJSONSchema(create))).toContain("Id of the fix you would pick");
+  });
+  test("a rejected create_finding keeps its arguments, and completing the item without saving it is reported", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-unsaved-")), source = path.join(dir, "project"), bin = path.join(dir, "bin");
+    fs.mkdirSync(source); fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(dir, "tracking.json"), JSON.stringify({ repo: source, target: "test", session: "s" }));
+    fs.writeFileSync(path.join(dir, "plan.json"), JSON.stringify({ root: source }));
+    fs.writeFileSync(path.join(dir, "jobs.json"), JSON.stringify([{ id: "one", queue: "all", set: null, parts: [], principles: [] }]));
+    fs.mkdirSync(path.join(dir, "agents/reviewer-one"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "agents/reviewer-one/INSTRUCTIONS.md"), "Test worker");
+    const call = (tool: string, args: unknown, error?: string) => ({ type: "item.completed", item: { type: "mcp_tool_call", tool, server: "review", arguments: args, status: error ? "failed" : "completed", result: { isError: Boolean(error), content: [{ type: "text", text: error ?? "{}" }] } } });
+    const lost = { finding: { title: "Lost", recommendedFix: "Use the shared button" }, idempotencyKey: "source:1" };
+    const events = [
+      // Saved on the retry: not lost.
+      call("create_finding", { finding: { title: "Kept", priority: "P2" }, idempotencyKey: "a:1" }, "priority must be one of p0, p1, p2, p3, p4"),
+      call("create_finding", { finding: { title: "Kept", priority: "p2" }, idempotencyKey: "a:1" }),
+      call("complete_review_work", { item: "passsy/a-rule", claim: "t", result: {} }),
+      // Given up on: the item is complete and the finding is nowhere.
+      call("create_finding", lost, 'Invalid record id in recommendedFix: "Use the shared button"'),
+      call("complete_review_work", { item: "source", claim: "t", result: {} }),
+    ];
+    fs.writeFileSync(path.join(bin, "codex"), `#!${process.execPath}\nfor (const event of ${JSON.stringify(events)}) console.log(JSON.stringify(event));\n`, { mode: 0o755 });
+    const previous = process.env.PATH; process.env.PATH = bin + path.delimiter + previous;
+    try { await runReviewer(dir, "one", "/unused-script", "test", "medium"); } finally { process.env.PATH = previous; }
+    const audit = fs.readFileSync(path.join(dir, "agents/reviewer-one/tool-audit.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    expect(audit.map(event => event.arguments)).toEqual([events[0]!.item.arguments, undefined, undefined, lost, undefined]);
+    expect(unsavedFindings(dir)).toEqual([
+      'reviewer-one completed source after 1 rejected create_finding call and saved no finding afterwards. Last error: Invalid record id in recommendedFix: "Use the shared button". The rejected arguments are in agents/reviewer-one/tool-audit.jsonl',
+    ]);
   });
   test("searches source without rg on the PATH", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "reviewer-search-"));

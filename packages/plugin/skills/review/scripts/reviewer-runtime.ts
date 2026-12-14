@@ -45,6 +45,9 @@ function searchFiles(query: string, target: string): string {
 const recordSchema = (name: string, field: string): z.ZodType<Record<string, unknown>> =>
   zodSchema((toolNamed(name)!.inputSchema as any).properties[field]) as z.ZodType<Record<string, unknown>>;
 
+/** The record tools whose rejected arguments are worth keeping: a finding or occurrence that was never saved exists nowhere else. */
+const WRITING_RECORD_TOOLS = ["create_finding", "update_finding", "create_occurrence", "update_occurrence"];
+
 /** A capability boundary: no command strings, generic writes, registry mutations or other agents. */
 export function reviewerAccess(dir: string, jobId: string) {
   dir = fs.realpathSync(dir);
@@ -306,7 +309,8 @@ export async function runReviewer(dir: string, job: string, script: string, mode
             }
           }
           // Audit capabilities and outcomes without creating another advice/findings store.
-          const record = { at: new Date().toISOString(), type: event.type, ...(event.thread_id ? { thread: event.thread_id } : {}), ...(["error", "turn.failed"].includes(event.type) ? { error: String(event.message ?? event.error?.message ?? event.error ?? "Unspecified CLI failure").slice(0, 2000) } : {}), ...(item ? { tool: item.tool, server: item.server, kind: item.type, status: item.status, error: failure, ...(item.tool === "read_text" ? { path: item.arguments?.path } : {}), ...(item.arguments?.item ? { item: item.arguments.item } : {}), ...(item.type === "agent_message" ? { text: item.text } : {}) } : {}), ...(event.usage ? { usage: event.usage } : {}), ...(event.duration_ms !== undefined ? { duration_ms: event.duration_ms } : {}), ...(event.total_cost_usd !== undefined ? { total_cost_usd: event.total_cost_usd } : {}) };
+          // A rejected record write is the exception: its arguments are kept, because the finding they describe was saved nowhere.
+          const record = { at: new Date().toISOString(), type: event.type, ...(event.thread_id ? { thread: event.thread_id } : {}), ...(["error", "turn.failed"].includes(event.type) ? { error: String(event.message ?? event.error?.message ?? event.error ?? "Unspecified CLI failure").slice(0, 2000) } : {}), ...(item ? { tool: item.tool, server: item.server, kind: item.type, status: item.status, error: failure, ...(item.tool === "read_text" ? { path: item.arguments?.path } : {}), ...(item.arguments?.item ? { item: item.arguments.item } : {}), ...(failure && WRITING_RECORD_TOOLS.includes(item.tool) ? { arguments: item.arguments } : {}), ...(item.type === "agent_message" ? { text: item.text } : {}) } : {}), ...(event.usage ? { usage: event.usage } : {}), ...(event.duration_ms !== undefined ? { duration_ms: event.duration_ms } : {}), ...(event.total_cost_usd !== undefined ? { total_cost_usd: event.total_cost_usd } : {}) };
           const serialized = JSON.stringify(record) + "\n";
           audit.write(serialized); process.stdout.write(serialized);
           }
@@ -332,6 +336,34 @@ export const SANDBOXED_HOST = "The worker CLI could not start inside the host sa
 export function failureKind(events: { type?: string; error?: unknown }[]): "blocked" | "transient" {
   const errors = events.filter(e => e.error).map(e => typeof e.error === "string" ? e.error : JSON.stringify(e.error)).join("\n");
   return /possible cybersecurity risk|content was flagged|safeguard|safety.{0,30}(reject|block)|policy.{0,30}(reject|violation)|permission.{0,80}denied|auto mode classifier|create unsafe agents|tool use was rejected|user doesn't want to proceed/i.test(errors) ? "blocked" : "transient";
+}
+
+/**
+ * Items a reviewer completed although the server had rejected its last create_finding there.
+ * Such an item counts as covered, so nothing else tells the coordinator that an established issue was dropped.
+ */
+export function unsavedFindings(dir: string): string[] {
+  const agents: string = path.join(dir, "agents");
+  if (!fs.existsSync(agents)) return [];
+  const unsaved: string[] = [];
+  for (const folder of fs.readdirSync(agents).filter(name => name.startsWith("reviewer-")).sort()) {
+    // The audits of crashed attempts stay beside the live one, and the items they completed stay completed.
+    for (const name of fs.readdirSync(path.join(agents, folder)).filter(each => each.startsWith("tool-audit.jsonl")).sort()) {
+      let rejected: string[] = [];
+      for (const line of fs.readFileSync(path.join(agents, folder, name), "utf8").split("\n").filter(Boolean)) {
+        let event: { tool?: string; status?: string; error?: unknown; item?: string };
+        try { event = JSON.parse(line); } catch { continue; /* A killed worker can leave half a line. */ }
+        if (event.tool === "create_finding" && event.error) rejected.push(String(event.error));
+        // Saving the finding on a retry, or attaching the issue another item filed, settles the rejection.
+        else if ((event.tool === "create_finding" || event.tool === "attach_finding") && event.status === "completed" && !event.error) rejected = [];
+        else if (event.tool === "complete_review_work" && event.status === "completed" && !event.error) {
+          if (rejected.length) unsaved.push(`${folder} completed ${event.item} after ${rejected.length} rejected create_finding ${rejected.length === 1 ? "call" : "calls"} and saved no finding afterwards. Last error: ${rejected.at(-1)}. The rejected arguments are in agents/${folder}/${name}`);
+          rejected = [];
+        }
+      }
+    }
+  }
+  return unsaved;
 }
 
 /** Restart ordinary dead workers in fresh contexts; never replay a safeguard-rejected item. */
