@@ -70,7 +70,13 @@ export function reviewerAccess(dir: string, jobId: string) {
       const file = readable.has(relative) ? canonical : sourcePath(input);
       if (readable.has(relative) && !contained(dir, file)) throw new Error("Artifact symlink escapes review directory");
       if (fs.statSync(file).size > 2_000_000) throw new Error("File is too large");
-      return fs.readFileSync(file, "utf8").split("\n").slice(start - 1, start - 1 + count).map((line, i) => `${start + i}: ${line}`).join("\n");
+      const text: string = fs.readFileSync(file, "utf8");
+      const lines: string[] = text.split("\n");
+      const total: number = text.endsWith("\n") ? lines.length - 1 : lines.length;
+      const end: number = start - 1 + count;
+      const shown: string = lines.slice(start - 1, end).map((line, i) => `${start + i}: ${line}`).join("\n");
+      // A reader that stops at the default count must learn that the file goes on, or it acts on half its instructions.
+      return end < total ? `${shown}\n[Lines ${start}-${end} of ${total}. Read on with start ${end + 1}.]` : shown;
     },
     search(query: string, input = "."): string {
       const target = sourcePath(input);

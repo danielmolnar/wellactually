@@ -94,6 +94,21 @@ describe("reviewer capability boundary", () => {
     expect(access.verdict({ job: "all", verdicts: [], outside: [] })).toBe("Coverage saved");
     expect(fs.existsSync(path.join(review, "verdicts/all.json"))).toBe(true);
   });
+  test("a read that stops before the end of a file says where to read on", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "reviewer-read-"));
+    const source = path.join(root, "source"), review = path.join(root, "review");
+    fs.mkdirSync(source); fs.mkdirSync(path.join(review, "agents/reviewer-all"), { recursive: true });
+    fs.writeFileSync(path.join(review, "plan.json"), JSON.stringify({ root: source, target: {}, principles: [] }));
+    fs.writeFileSync(path.join(review, "jobs.json"), JSON.stringify([{ id: "all", principles: [], parts: [] }]));
+    fs.writeFileSync(path.join(review, "tracking.json"), JSON.stringify({ target: "local", run: "r" }));
+    // Longer than the default count, as generated instructions are.
+    fs.writeFileSync(path.join(review, "agents/reviewer-all/INSTRUCTIONS.md"), Array.from({ length: 235 }, (_, i) => `line ${i + 1}`).join("\n") + "\n");
+    const access = reviewerAccess(review, "all");
+    const first = access.read("agents/reviewer-all/INSTRUCTIONS.md").split("\n");
+    expect(first.slice(-2)).toEqual(["200: line 200", "[Lines 1-200 of 235. Read on with start 201.]"]);
+    expect(access.read("agents/reviewer-all/INSTRUCTIONS.md", 201).split("\n").at(-2)).toBe("235: line 235");
+    expect(access.read("agents/reviewer-all/INSTRUCTIONS.md", 201)).not.toContain("Read on");
+  });
   test("the gateway declares the finding fields a reviewer would otherwise guess", () => {
     const create = z.object({ ...reviewerRecordTools().find(([name]) => name === "create_finding")![1] } as Record<string, z.ZodType>);
     const finding = { title: "T", description: "D", rules: [{ id: "passsy/a-rule" }], tags: ["introduced"], fixes: [{ description: "Do X" }], recommendedFix: "F1", route: "this-change", evidence: [{ kind: "source", polarity: "supports", description: "x", artifacts: [] }] };
