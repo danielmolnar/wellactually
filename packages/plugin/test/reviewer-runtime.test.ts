@@ -2,8 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, test } from "vitest";
+import { z } from "zod";
 import { fileURLToPath } from "node:url";
-import { reviewerAccess, runWorkerPool, claudeWorkerArgs } from "../skills/review/scripts/reviewer-runtime.ts";
+import { reviewerAccess, reviewerRecordTools, runWorkerPool, claudeWorkerArgs } from "../skills/review/scripts/reviewer-runtime.ts";
 import { claimReviewSession, getReviewSession } from "../../review-inbox/queues.mts";
 
 describe("reviewer capability boundary", () => {
@@ -92,6 +93,15 @@ describe("reviewer capability boundary", () => {
     expect(() => access.read("outside")).toThrow();
     expect(access.verdict({ job: "all", verdicts: [], outside: [] })).toBe("Coverage saved");
     expect(fs.existsSync(path.join(review, "verdicts/all.json"))).toBe(true);
+  });
+  test("the gateway declares the finding fields a reviewer would otherwise guess", () => {
+    const create = z.object({ ...reviewerRecordTools().find(([name]) => name === "create_finding")![1] } as Record<string, z.ZodType>);
+    const finding = { title: "T", description: "D", rules: [{ id: "passsy/a-rule" }], tags: ["introduced"], fixes: [{ description: "Do X" }], recommendedFix: "F1", route: "this-change", evidence: [{ kind: "source", polarity: "supports", description: "x", artifacts: [] }] };
+    expect(create.safeParse({ finding: { ...finding, priority: "p2" }, idempotencyKey: "source:1" }).success).toBe(true);
+    const rejected = create.safeParse({ finding: { ...finding, priority: "P2" }, idempotencyKey: "source:1" });
+    expect(rejected.error!.issues.map(issue => issue.path.join("."))).toEqual(["finding.priority"]);
+    expect(create.safeParse({ finding: { ...finding, fixes: ["Do X"] }, idempotencyKey: "source:1" }).success).toBe(false);
+    expect(JSON.stringify(z.toJSONSchema(create))).toContain("Id of the fix you would pick");
   });
   test("searches source without rg on the PATH", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "reviewer-search-"));

@@ -41,6 +41,10 @@ function searchFiles(query: string, target: string): string {
   return out.join("\n").slice(0, 40000);
 }
 
+/** One field of a record tool as the Findings core declares it, so a gateway states the same formats as the store enforces. */
+const recordSchema = (name: string, field: string): z.ZodType<Record<string, unknown>> =>
+  zodSchema((toolNamed(name)!.inputSchema as any).properties[field]) as z.ZodType<Record<string, unknown>>;
+
 /** A capability boundary: no command strings, generic writes, registry mutations or other agents. */
 export function reviewerAccess(dir: string, jobId: string) {
   dir = fs.realpathSync(dir);
@@ -152,6 +156,22 @@ export function reviewerAccess(dir: string, jobId: string) {
   };
 }
 
+/**
+ * The record tools of a reviewer, with the fields as the Findings core declares them.
+ * A reviewer learns a field's format from nowhere else: that priority is lowercase, and that recommendedFix is a fix id and not the fix in words.
+ */
+export function reviewerRecordTools() {
+  return [
+    ["create_finding",{finding:recordSchema("create_finding","finding"),prefix:z.string().regex(/^[A-Za-z]$/).optional(),idempotencyKey:z.string()}],
+    ["get_finding",{id:z.string()}],
+    ["update_finding",{id:z.string(),expectedRevision:z.number().int(),patch:recordSchema("update_finding","patch")}],
+    ["create_occurrence",{occurrence:recordSchema("create_occurrence","occurrence"),prefix:z.string().regex(/^[A-Za-z]$/).optional(),idempotencyKey:z.string().optional()}],
+    ["get_occurrence",{id:z.string()}],
+    ["list_occurrences",{findingId:z.string()}],
+    ["update_occurrence",{id:z.string(),expectedRevision:z.number().int(),patch:recordSchema("update_occurrence","patch")}],
+  ] as const;
+}
+
 export async function serveReviewer(dir: string, job: string): Promise<void> {
   const access = reviewerAccess(dir, job);
   const server = new McpServer({ name: "wellactually-reviewer", version: "1.0.0" });
@@ -160,16 +180,7 @@ export async function serveReviewer(dir: string, job: string): Promise<void> {
   server.registerTool("search_source", { inputSchema: { query: z.string(), path: z.string().optional() } }, async args => reply(access.search(args.query, args.path)));
   server.registerTool("read_before", { inputSchema: { path: z.string() } }, async args => reply(access.before(args.path)));
   server.registerTool("get_principle", { inputSchema: { id: z.string() } }, async args => reply(access.principle(args.id)));
-  const data = z.record(z.string(),z.unknown());
-  for (const [name,inputSchema] of [
-    ["create_finding",{finding:data,prefix:z.string().regex(/^[A-Za-z]$/).optional(),idempotencyKey:z.string()}],
-    ["get_finding",{id:z.string()}],
-    ["update_finding",{id:z.string(),expectedRevision:z.number().int(),patch:data}],
-    ["create_occurrence",{occurrence:data,prefix:z.string().regex(/^[A-Za-z]$/).optional(),idempotencyKey:z.string().optional()}],
-    ["get_occurrence",{id:z.string()}],
-    ["list_occurrences",{findingId:z.string()}],
-    ["update_occurrence",{id:z.string(),expectedRevision:z.number().int(),patch:data}],
-  ] as const) server.registerTool(name,{inputSchema},async (input: Record<string,unknown>)=>reply(access.recordTool(name,input)));
+  for (const [name,inputSchema] of reviewerRecordTools()) server.registerTool(name,{description:`${toolNamed(name)!.description} The gateway supplies repo, target and a finding's origins.`,inputSchema},async (input: Record<string,unknown>)=>reply(access.recordTool(name,input)));
   server.registerTool("claim_review_work", { inputSchema: {} }, async () => reply(access.claim()));
   server.registerTool("attach_finding", { inputSchema: { id: z.string() } }, async args => reply(access.attach(args.id)));
   server.registerTool("complete_review_work", { inputSchema: { item: z.string(), claim: z.string(), result: z.record(z.string(), z.unknown()) } }, async args => reply(access.complete(args.item, args.claim, args.result)));
@@ -210,8 +221,7 @@ export async function serveVerification(dir: string, worker: string): Promise<vo
   const active = () => getReviewSession(args, plan.root).queues.find(q => q.id === "verification")?.items.find(i => !i.completed && !i.blocked && i.claim?.worker === worker && Date.parse(i.claim.until) > Date.now());
   server.registerTool("claim_review_work", { inputSchema: {} }, async () => reply(claimReviewWork(args, plan.root)));
   const assigned = (id: string) => { const item=active(); if(!item?.findings?.includes(id)) throw new Error("Finding is outside the claimed issue"); return getFindingRecord({...args,id},plan.root); };
-  const schema = (name:string,field:string) => zodSchema((toolNamed(name)!.inputSchema as any).properties[field]) as z.ZodType<Record<string,unknown>>;
-  const findingPatch=schema("update_finding","patch"), occurrenceData=schema("create_occurrence","occurrence"), occurrencePatch=schema("update_occurrence","patch");
+  const findingPatch=recordSchema("update_finding","patch"), occurrenceData=recordSchema("create_occurrence","occurrence"), occurrencePatch=recordSchema("update_occurrence","patch");
   server.registerTool("list_findings",{inputSchema:{}},async()=>{const item=active();if(!item)throw new Error("Claim an issue first");return reply(listFindingRecords({...args,run:tracking.run},plan.root).filter(f=>item.findings!.includes(f.id)));});
   server.registerTool("get_finding",{inputSchema:{id:z.string()}},async({id})=>reply(assigned(id)));
   server.registerTool("update_finding",{inputSchema:{id:z.string(),expectedRevision:z.number().int(),patch:findingPatch}},async input=>{assigned(input.id);if(["verdict","reportedAt","origins","metadata","note"].some(k=>k in input.patch)||(input.patch.assessments as any[]??[]).some(a=>a.authorType==="human"))throw new Error("Proof workers cannot change provenance or human notes/assessments");return reply(updateFindingRecord({...input,...args,patch:proofs.record(input.patch)},plan.root));});
