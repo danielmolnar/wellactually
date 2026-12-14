@@ -104,7 +104,7 @@ If enforcement is unavailable, stop before dispatch rather than claiming isolati
 Workers repeatedly claim, investigate and complete one item, then claim the next.
 Twenty determines initial worker count, not a stopping limit.
 A source item ensures holistic review once per set.
-Retain supported P3/P4 findings.
+Retain supported p3/p4 findings.
 complete_review_work rejects contradictory coverage immediately so the same worker corrects it before moving on; never launch a fresh full review just to fix labels.
 Renew long investigations before the 15-minute lease expires.
 Waiting means all remaining work belongs to other workers: exit without polling.
